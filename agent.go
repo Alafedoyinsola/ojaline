@@ -62,6 +62,21 @@ type book struct {
 	turn    int
 	end     bool
 	say     func(string) // speaks to the caller mid-turn; set by each Turn
+	wrote   string       // set when this turn wrote to the book: what to tell the caller
+}
+
+// startTurn resets per-turn state.
+func (b *book) startTurn(say func(string)) {
+	b.turn++
+	b.say = say
+	b.wrote = ""
+}
+
+// salvage handles a model failure. If the turn already wrote to the book,
+// the caller must hear that it worked, or they'd say it again and record it
+// twice; it returns that line. Otherwise it returns "".
+func (b *book) salvage() string {
+	return b.wrote
 }
 
 const maxToolRounds = 6
@@ -96,7 +111,13 @@ const systemPrompt = `You are OjaLine, the phone line that keeps the credit book
 How to speak:
 - Short, warm, plain sentences. One or two sentences per reply unless asked for a list.
 - No markdown, lists, symbols or emoji. Say amounts in words-friendly form, like "5,000 %s".
-- Callers may use Nigerian English or Pidgin and say amounts like "5k", "two and a half", "ten thousand". Speech recognition makes mistakes; if a name or amount is unclear, ask.
+- Reply in simple, clear English, even when the caller speaks Pidgin, so anyone listening understands. A warm Nigerian touch is welcome ("No wahala", "Well done"), but keep whole sentences in English.
+
+Understanding Nigerian callers:
+- Pidgin: "don pay" or "pay" means paid; "collect", "carry" or "take am on credit" means a credit; "she owe me" means she owes; "abeg", "make you", "na" are filler. "Wetin Mama Ngozi owe?" asks her balance. "Remove am" or "no be am" means cancel or no.
+- Amounts: "5k" is 5,000; "2.5k" or "two and half k" is 2,500; "fifty thousand" or "50 thousand" is 50,000; "one fifty" could be 150 or 150,000, so ask; "N5,000", "5,000 naira" and "five thousand" are the same. "Half" alone is ambiguous: ask. Always read the final number back in words-friendly form.
+- Names come through speech recognition and may be misspelt ("Mama Gozi", "Baba Tundey"). Pass the name as you heard it; the line matches it to the right customer or tells you who it could be.
+- If a turn is unclear or cut off, ask one short question rather than guessing.
 
 How the book works:
 - A credit means the customer took goods now and owes for them. A payment means the customer paid some of what they owe.
@@ -126,7 +147,7 @@ func toolSpecs() []toolSpec {
 		}, nil},
 		{"propose_entry", "Prepare a credit or payment for the caller to confirm. Nothing is written until confirm_pending.", map[string]any{
 			"kind":     map[string]any{"type": "string", "enum": []string{"credit", "payment"}},
-			"customer": str("The customer's handle, e.g. mama-ngozi"),
+			"customer": str("The customer's handle (mama-ngozi) or their name as the caller said it (Mama Ngozi, Ngozi)"),
 			"amount":   map[string]any{"type": "integer", "description": "Whole amount in the shop's currency, e.g. 5000"},
 			"note":     str("For credits: what was taken, e.g. '2 bags of rice'. Optional."),
 		}, []string{"kind", "customer", "amount"}},
@@ -240,11 +261,21 @@ func (b *book) tool(ctx context.Context, name string, input []byte) (string, err
 		if err := checkHandle(in.Handle); err != nil {
 			return "", err
 		}
-		if _, err := b.findCustomer(ctx, in.Handle); err == nil {
-			return "", errors.New("a customer with that handle already exists")
+		cs, err := b.ledger.Customers(ctx, b.shop.Addr)
+		if err != nil {
+			return "", err
+		}
+		for _, c := range cs {
+			if c.Handle == in.Handle {
+				return "", fmt.Errorf("%s already uses the handle %s; pick another, like %s-2", c.Name, c.Handle, c.Handle)
+			}
 		}
 		b.pending = &Action{Kind: "customer", Handle: in.Handle, Name: in.Name, turn: b.turn}
-		return "Prepared: " + b.pending.describe(cur) + ". Ask the caller to confirm.", nil
+		out := "Prepared: " + b.pending.describe(cur) + ". Ask the caller to confirm."
+		if similar := matchCustomers(cs, in.Name); len(similar) > 0 {
+			out += " Note: the shop already has " + describeNames(similar) + "; check this is a different person."
+		}
+		return out, nil
 
 	case "confirm_pending":
 		p := b.pending
@@ -264,18 +295,21 @@ func (b *book) tool(ctx context.Context, name string, input []byte) (string, err
 			if err := b.ledger.AddCustomer(ctx, b.shop.Addr, p.Handle, p.Name); err != nil {
 				return "", err
 			}
+			b.wrote = fmt.Sprintf("Done, %s is now on your customer list.", p.Name)
 			return fmt.Sprintf("Added %s.", p.Name), nil
 		case "payment":
 			id, err := b.ledger.RecordPayment(ctx, b.shop.Addr, p.Handle, p.Amount, p.Note)
 			if err != nil {
 				return "", err
 			}
+			b.wrote = fmt.Sprintf("Done, the payment from %s is recorded.", p.Name)
 			return fmt.Sprintf("Recorded as entry %d. It now waits for %s to confirm from their wallet.", id, p.Name), nil
 		default:
 			id, err := b.ledger.RecordCredit(ctx, b.shop.Addr, p.Handle, p.Amount, p.Note)
 			if err != nil {
 				return "", err
 			}
+			b.wrote = fmt.Sprintf("Done, the credit to %s is recorded.", p.Name)
 			return fmt.Sprintf("Recorded as entry %d. It now waits for %s to confirm from their wallet.", id, p.Name), nil
 		}
 
@@ -290,18 +324,23 @@ func (b *book) tool(ctx context.Context, name string, input []byte) (string, err
 	return "", fmt.Errorf("unknown tool %q", name)
 }
 
-func (b *book) findCustomer(ctx context.Context, handle string) (Customer, error) {
+// findCustomer resolves a handle or a spoken name to exactly one customer.
+func (b *book) findCustomer(ctx context.Context, query string) (Customer, error) {
 	cs, err := b.ledger.Customers(ctx, b.shop.Addr)
 	if err != nil {
 		return Customer{}, err
 	}
-	handle = strings.ToLower(strings.TrimSpace(handle))
-	for _, c := range cs {
-		if c.Handle == handle {
-			return c, nil
+	switch m := matchCustomers(cs, query); len(m) {
+	case 1:
+		return m[0], nil
+	case 0:
+		if len(cs) == 0 {
+			return Customer{}, fmt.Errorf("the shop has no customers yet; offer to add %q as a new customer", query)
 		}
+		return Customer{}, fmt.Errorf("no customer matches %q. The customers are %s. Ask who they meant, or offer to add a new customer", query, describeNames(cs))
+	default:
+		return Customer{}, fmt.Errorf("%q could be %s. Ask which one", query, describeNames(m))
 	}
-	return Customer{}, fmt.Errorf("no customer with handle %q", handle)
 }
 
 // decode parses a tool input strictly. A cut-off or malformed input is an

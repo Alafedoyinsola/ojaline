@@ -37,6 +37,14 @@ flowchart LR
 - **PIN per shop**, three tries, then the line hangs up. Caller ID alone isn't trusted.
 - **Signed webhooks:** `X-Twilio-Signature` is checked on `/twiml`, and each websocket must carry a per-call token, so nobody else can reach the agent.
 - **Least privilege on chain:** the server holds a clerk key, never the trader's key.
+- **No double recording:** if the model fails after a write has landed, the line still tells the caller it's recorded, so they don't say it again.
+- **Rate limits:** on Gemini's free tier each model is limited per minute, so a busy turn falls back to the next model.
+
+## Understanding Nigerian callers
+
+- **Names:** speech recognition mangles names, so lookup is forgiving: "Mama Gozi", "Mama N" and "Baba Tundey" find the right customer. It never guesses between two people. If "Ngozi" could be Mama Ngozi or Ngozi Okafor, it asks which one.
+- **Pidgin:** "Mama Ngozi don pay 5k", "Baba Tunde collect two bags of rice on credit" and "Wetin she owe me?" are understood. Replies stay in clear English so everyone listening follows.
+- **Amounts:** "5k", "2.5k", "fifty thousand" and "N5,000" are understood, unclear amounts are asked about, and every amount is read back before anything is written.
 
 ## Run it
 
@@ -45,6 +53,7 @@ Needs Go 1.27+.
 ```sh
 go test ./...                      # unit tests (no network)
 go run . -console                  # talk to the agent in your terminal, against a practice book in memory
+go run . -simcall -                 # a whole phone call through the real server (TwiML, signature, PIN, barge-in), Twilio simulated
 go run . -models                   # list the Gemini models your key can use
 go run . -read -shop <address>     # read a live shop from the testnet
 go run . -smoke <gnokey-key> -shop <address>   # live clerk writes, signed from your local gnokey keybase
@@ -84,7 +93,9 @@ Point the Twilio number's voice webhook at `POST https://<your host>/twiml`.
 | `agent.go` | Model-neutral part: system prompt, tools, the write gate |
 | `gemini.go`, `claude.go` | The streaming tool loop for each model |
 | `ledger.go` | Ledgerline client (gnoclient) and an in-memory book |
+| `names.go` | Forgiving customer name matching |
 | `smoke.go` | Live checks against the testnet |
+| `simcall.go` | A simulated phone call through the real server |
 
 ## License
 

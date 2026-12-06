@@ -34,12 +34,18 @@ func claudeTools() []anthropic.ToolUnionParam {
 }
 
 func (a *Agent) Turn(ctx context.Context, text string, say func(string)) (end bool, err error) {
-	a.turn++
-	a.say = say
+	a.startTurn(say)
 	start := len(a.messages)
 	defer func() {
 		if err != nil && ctx.Err() == nil {
 			a.messages = a.messages[:start]
+			if msg := a.salvage(); msg != "" {
+				say(msg)
+				a.messages = append(a.messages,
+					anthropic.NewUserMessage(anthropic.NewTextBlock(text)),
+					anthropic.NewAssistantMessage(anthropic.NewTextBlock(msg)))
+				end, err = a.end, nil
+			}
 		}
 	}()
 	a.messages = append(a.messages, anthropic.NewUserMessage(anthropic.NewTextBlock(text)))
@@ -97,6 +103,9 @@ func (a *Agent) Turn(ctx context.Context, text string, say func(string)) (end bo
 			results = append(results, anthropic.NewToolResultBlock(tu.ID, out, isErr))
 		}
 		a.messages = append(a.messages, anthropic.NewUserMessage(results...))
+		if a.end && spoken.Len() > 0 {
+			return true, nil // goodbye said and hang-up asked for
+		}
 	}
 	return a.end, errors.New("too many tool rounds")
 }

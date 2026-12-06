@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -15,12 +16,13 @@ import (
 type GeminiAgent struct {
 	book
 	client  *genai.Client
-	model   string
+	models  []string // tried in order; the free tier limits each one per minute
+	current int
 	history []*genai.Content
 }
 
-func newGeminiAgent(client *genai.Client, model string, ledger Ledger, shop Shop) *GeminiAgent {
-	return &GeminiAgent{book: book{ledger: ledger, shop: shop}, client: client, model: model}
+func newGeminiAgent(client *genai.Client, models []string, ledger Ledger, shop Shop) *GeminiAgent {
+	return &GeminiAgent{book: book{ledger: ledger, shop: shop}, client: client, models: models}
 }
 
 func geminiTools() []*genai.Tool {
@@ -40,13 +42,20 @@ func geminiTools() []*genai.Tool {
 }
 
 func (g *GeminiAgent) Turn(ctx context.Context, text string, say func(string)) (end bool, err error) {
-	g.turn++
-	g.say = say
-	// On a failed turn, forget it entirely so the next one starts clean.
+	g.startTurn(say)
 	start := len(g.history)
 	defer func() {
 		if err != nil && ctx.Err() == nil {
+			// Forget the failed turn so the next one starts clean, but if
+			// it already wrote to the book, say so.
 			g.history = g.history[:start]
+			if msg := g.salvage(); msg != "" {
+				say(msg)
+				g.history = append(g.history,
+					genai.NewContentFromText(text, genai.RoleUser),
+					genai.NewContentFromText(msg, genai.RoleModel))
+				end, err = g.end, nil
+			}
 		}
 	}()
 	g.history = append(g.history, genai.NewContentFromText(text, genai.RoleUser))
@@ -61,38 +70,18 @@ func (g *GeminiAgent) Turn(ctx context.Context, text string, say func(string)) (
 	}
 
 	for round := 0; round < maxToolRounds; round++ {
-		// Keep every part the model sends, including thought signatures,
-		// so the history we send back is exactly what it produced.
-		var parts []*genai.Part
-		var calls []*genai.FunctionCall
-		var spoken strings.Builder
-		for resp, err := range g.client.Models.GenerateContentStream(ctx, g.model, g.history, cfg) {
-			if err != nil {
-				if ctx.Err() != nil {
-					g.history = append(g.history, genai.NewContentFromText(interruptedText(spoken.String()), genai.RoleModel))
-					return false, ctx.Err()
-				}
-				return false, err
-			}
-			if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
-				continue
-			}
-			for _, p := range resp.Candidates[0].Content.Parts {
-				parts = addPart(parts, p)
-				switch {
-				case p.FunctionCall != nil:
-					calls = append(calls, p.FunctionCall)
-				case p.Text != "" && !p.Thought:
-					spoken.WriteString(p.Text)
-					say(p.Text)
-				}
-			}
-		}
+		parts, calls, spoken, err := g.generate(ctx, cfg, say)
 		if ctx.Err() != nil {
-			g.history = append(g.history, genai.NewContentFromText(interruptedText(spoken.String()), genai.RoleModel))
+			g.history = append(g.history, genai.NewContentFromText(interruptedText(spoken), genai.RoleModel))
 			return false, ctx.Err()
 		}
+		if err != nil {
+			return false, err
+		}
 		if len(parts) == 0 {
+			if round > 0 {
+				return g.end, nil // nothing more to say after the tool results
+			}
 			return g.end, errors.New("empty reply from Gemini")
 		}
 		g.history = append(g.history, &genai.Content{Role: string(genai.RoleModel), Parts: parts})
@@ -116,8 +105,64 @@ func (g *GeminiAgent) Turn(ctx context.Context, text string, say func(string)) (
 			}})
 		}
 		g.history = append(g.history, &genai.Content{Role: string(genai.RoleUser), Parts: results})
+		if g.end && spoken != "" {
+			return true, nil // goodbye said and hang-up asked for: no need for another round
+		}
 	}
 	return g.end, errors.New("too many tool rounds")
+}
+
+// generate streams one model reply. When a model is over its rate limit
+// before saying anything, it moves on to the next model in the list.
+func (g *GeminiAgent) generate(ctx context.Context, cfg *genai.GenerateContentConfig, say func(string)) (parts []*genai.Part, calls []*genai.FunctionCall, spoken string, err error) {
+	for attempt := 0; attempt < len(g.models); attempt++ {
+		parts, calls = nil, nil
+		var sb strings.Builder
+		err = nil
+		for resp, e := range g.client.Models.GenerateContentStream(ctx, g.models[g.current], g.history, cfg) {
+			if e != nil {
+				err = e
+				break
+			}
+			if len(resp.Candidates) == 0 || resp.Candidates[0].Content == nil {
+				continue
+			}
+			for _, p := range resp.Candidates[0].Content.Parts {
+				parts = addPart(parts, p)
+				switch {
+				case p.FunctionCall != nil:
+					calls = append(calls, p.FunctionCall)
+				case p.Text != "" && !p.Thought:
+					sb.WriteString(p.Text)
+					say(p.Text)
+				}
+			}
+		}
+		spoken = sb.String()
+		if err == nil || ctx.Err() != nil || len(parts) > 0 || !retryable(err) {
+			return parts, calls, spoken, err
+		}
+		slog.Warn("gemini model busy, switching", "model", g.models[g.current], "err", shortErr(err))
+		g.current = (g.current + 1) % len(g.models)
+	}
+	return parts, calls, spoken, err
+}
+
+// retryable reports rate limits and overloads, which another model may not have.
+func retryable(err error) bool {
+	var apiErr genai.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.Code == 429 || apiErr.Code == 503 || apiErr.Code == 500
+	}
+	return false
+}
+
+func shortErr(err error) string {
+	s := err.Error()
+	if len(s) > 120 {
+		s = s[:120] + "..."
+	}
+	return s
 }
 
 // geminiModels lists the models this key can use for chat, best guess first.

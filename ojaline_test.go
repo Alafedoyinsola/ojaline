@@ -114,6 +114,13 @@ func TestAgentWriteGate(t *testing.T) {
 	if out, isErr := run("confirm_pending", `{}`); isErr || !strings.Contains(out, "Recorded as entry") {
 		t.Fatalf("confirm: %q", out)
 	}
+	if !strings.Contains(a.salvage(), "payment from Mama Ngozi is recorded") {
+		t.Fatalf("salvage line after a write: %q", a.salvage())
+	}
+	a.startTurn(nil)
+	if a.salvage() != "" {
+		t.Fatal("salvage line must reset each turn")
+	}
 	cs, _ := m.Customers(ctx, demoShopAddr)
 	if cs[1].Handle != "mama-ngozi" || cs[1].Owed != 20000 {
 		t.Fatalf("balance not updated: %+v", cs)
@@ -402,5 +409,44 @@ func TestAddPart(t *testing.T) {
 	ps = addPart(ps, &genai.Part{})
 	if len(ps) != 2 || ps[0].Text != "Mama Ngozi owes 20,000 naira." || string(ps[0].ThoughtSignature) != "sig" || ps[1].FunctionCall == nil {
 		t.Fatalf("parts: %+v", ps)
+	}
+}
+
+func TestMatchCustomers(t *testing.T) {
+	cs := []Customer{
+		{Handle: "mama-ngozi", Name: "Mama Ngozi"},
+		{Handle: "ngozi-okafor", Name: "Ngozi Okafor"},
+		{Handle: "baba-tunde", Name: "Baba Tunde"},
+		{Handle: "iya-bose", Name: "Iya Bose"},
+		{Handle: "chukwuemeka", Name: "Chukwuemeka"},
+	}
+	names := func(m []Customer) string {
+		var s []string
+		for _, c := range m {
+			s = append(s, c.Handle)
+		}
+		return strings.Join(s, ",")
+	}
+	for q, want := range map[string]string{
+		"mama-ngozi":   "mama-ngozi",              // handle
+		"Mama Ngozi":   "mama-ngozi",              // full name
+		"mama gozi":    "mama-ngozi",              // dropped first letter
+		"Mama N":       "mama-ngozi",              // initial
+		"Ngozi":        "mama-ngozi,ngozi-okafor", // ambiguous: ask
+		"Baba Tunde":   "baba-tunde",
+		"baba tundey":  "baba-tunde", // misheard
+		"Mama Tunde":   "",           // wrong title
+		"Iya Boss":     "iya-bose",
+		"Chukwuemekah": "chukwuemeka",
+		"Emeka":        "chukwuemeka", // suffix
+		"Mama":         "",            // title alone
+		"Musa":         "",
+	} {
+		if got := names(matchCustomers(cs, q)); got != want {
+			t.Errorf("%q: got %q want %q", q, got, want)
+		}
+	}
+	if d := describeNames(cs[:2]); d != "Mama Ngozi (mama-ngozi) or Ngozi Okafor (ngozi-okafor)" {
+		t.Errorf("describe: %q", d)
 	}
 }

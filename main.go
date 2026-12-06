@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -108,6 +109,16 @@ func main() {
 	}
 	if *smokeKey != "" || *smokeRead {
 		if err := runSmoke(cfg); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *simCall != "" {
+		script, err := loadCallScript(*simCall)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := runSimCall(cfg, script); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -261,7 +272,7 @@ func twimlHandler(cfg config, ledger Ledger, login *pinLogin, w http.ResponseWri
 	callSid := r.PostForm.Get("CallSid")
 
 	// Speech hints: the caller's customer names, plus money words.
-	hints := []string{"naira", "k", "credit", "paid", "owes"}
+	hints := []string{"naira", "5k", "credit", "paid", "owes", "don pay", "collect", "abeg", "wetin", "OjaLine"}
 	shop := cfg.DemoShop
 	if t, ok := login.trader(r.PostForm.Get("From")); ok {
 		shop = t.Shop
@@ -296,6 +307,10 @@ func twimlHandler(cfg config, ledger Ledger, login *pinLogin, w http.ResponseWri
 // validTwilioSignature checks X-Twilio-Signature: base64 HMAC-SHA1 over the
 // full URL followed by each POST parameter name and value, sorted by name.
 func validTwilioSignature(token, fullURL string, form url.Values, sig string) bool {
+	return eq(twilioSignature(token, fullURL, form), sig)
+}
+
+func twilioSignature(token, fullURL string, form url.Values) string {
 	keys := make([]string, 0, len(form))
 	for k := range form {
 		keys = append(keys, k)
@@ -311,8 +326,7 @@ func validTwilioSignature(token, fullURL string, form url.Values, sig string) bo
 	}
 	mac := hmac.New(sha1.New, []byte(token))
 	mac.Write([]byte(b.String()))
-	want := base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	return eq(want, sig)
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
 // relayToken binds the websocket to a call we answered, so nobody else can
@@ -368,19 +382,21 @@ func talkerFactory(cfg config, ledger Ledger) (func(Shop) Talker, error) {
 		if err != nil {
 			return nil, fmt.Errorf("gemini: %w", err)
 		}
-		model := cfg.GeminiModel
-		if model == "" {
-			ms, err := geminiModels(context.Background(), client)
-			if err != nil {
-				return nil, fmt.Errorf("gemini: listing models: %w", err)
-			}
-			if len(ms) == 0 {
-				return nil, fmt.Errorf("gemini: this key has no chat models; set GEMINI_MODEL")
-			}
-			model = ms[0]
+		models, err := geminiModels(context.Background(), client)
+		if err != nil {
+			return nil, fmt.Errorf("gemini: listing models: %w", err)
 		}
-		slog.Info("gemini model", "model", model)
-		return func(shop Shop) Talker { return newGeminiAgent(client, model, ledger, shop) }, nil
+		if cfg.GeminiModel != "" {
+			models = append([]string{cfg.GeminiModel}, slices.DeleteFunc(models, func(m string) bool { return m == cfg.GeminiModel })...)
+		}
+		if len(models) == 0 {
+			return nil, fmt.Errorf("gemini: this key has no chat models; set GEMINI_MODEL")
+		}
+		if len(models) > 4 {
+			models = models[:4]
+		}
+		slog.Info("gemini models", "order", strings.Join(models, ", "))
+		return func(shop Shop) Talker { return newGeminiAgent(client, models, ledger, shop) }, nil
 	}
 	return nil, fmt.Errorf("AI_PROVIDER must be claude or gemini, not %q", cfg.Provider)
 }
