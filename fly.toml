@@ -1,0 +1,38 @@
+# Fly.io config for OjaLine.
+# Secrets (set with `fly secrets`, never here): CLERK_MNEMONIC, GEMINI_API_KEY
+# or ANTHROPIC_API_KEY, TWILIO_AUTH_TOKEN, RELAY_SECRET, TRADERS.
+
+app = "ojaline"
+# Close to Twilio's US media edge and the AI APIs, which matters more for
+# turn latency than the caller's location.
+primary_region = "iad"
+
+[build]
+
+[env]
+  PORT = "8080"
+  PUBLIC_URL = "https://ojaline.fly.dev"
+  AI_PROVIDER = "gemini"
+  LEDGER = "gno"
+  LEDGER_PKG = "gno.land/r/g1purdlspz8uz6k9pmrqxwpdjgmxalfcuqfye6f9/ledgerline"
+  DEMO_SHOP = "g1purdlspz8uz6k9pmrqxwpdjgmxalfcuqfye6f9"
+  DEMO_PIN = "2580"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # A caller must never wait for a cold start: keep one machine running.
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "5s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
