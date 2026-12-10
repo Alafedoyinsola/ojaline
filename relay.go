@@ -38,6 +38,7 @@ type relay struct {
 	login     Login
 	newTalker func(Shop) Talker
 	verify    func(callSid, token string) bool // nil skips the check (tests)
+	maxCall   time.Duration                    // 0: no limit
 }
 
 const (
@@ -94,6 +95,13 @@ func (c *call) hangup(ctx context.Context) {
 func (c *call) run(ctx context.Context) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if c.rl.maxCall > 0 {
+		t := time.AfterFunc(c.rl.maxCall, func() {
+			c.say(ctx, "Sorry, that is the time limit for one call. Thank you for using OjaLine. Goodbye.")
+			c.hangup(ctx)
+		})
+		defer t.Stop()
+	}
 	for {
 		_, data, err := c.conn.Read(ctx)
 		if err != nil {

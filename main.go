@@ -52,6 +52,8 @@ type config struct {
 	Traders  []trader
 	DemoShop string
 	DemoPIN  string
+
+	Browser browserLine // call-from-the-web page
 }
 
 type trader struct {
@@ -86,6 +88,12 @@ func loadConfig() (config, error) {
 		Mnemonic:    os.Getenv("CLERK_MNEMONIC"),
 		DemoShop:    os.Getenv("DEMO_SHOP"),
 		DemoPIN:     os.Getenv("DEMO_PIN"),
+		Browser: browserLine{
+			AccountSID: os.Getenv("TWILIO_ACCOUNT_SID"),
+			APIKey:     os.Getenv("TWILIO_API_KEY"),
+			APISecret:  os.Getenv("TWILIO_API_SECRET"),
+			AppSID:     os.Getenv("TWILIO_TWIML_APP_SID"),
+		},
 	}
 	if s := os.Getenv("TRADERS"); s != "" {
 		if err := json.Unmarshal([]byte(s), &c.Traders); err != nil {
@@ -188,7 +196,9 @@ func newServer(cfg config, ledger Ledger, newTalker func(Shop) Talker) http.Hand
 		login:     login,
 		newTalker: newTalker,
 		verify:    func(sid, tok string) bool { return validRelayToken(cfg.RelaySecret, sid, tok) },
+		maxCall:   10 * time.Minute,
 	})
+	addWebRoutes(mux, cfg, ledger)
 	return mux
 }
 

@@ -30,6 +30,10 @@ flowchart LR
 4. The agent has tools: `list_customers`, `recent_entries`, `propose_entry`, `propose_new_customer`, `confirm_pending`, `cancel_pending`, `end_call`.
 5. Writes are signed by OjaLine's **clerk** key. The trader authorizes that key once in Ledgerline (`AuthorizeClerk`), which lets it add customers and record entries in that shop only. It can't confirm, dispute or cancel anything, the trader can revoke it at any time, and every entry it writes is marked "via clerk" on chain.
 
+## Call from your browser
+
+Open `/call` on the server to call OjaLine from a web page with the Twilio Voice JavaScript SDK, with no phone needed. The page asks for a 10-minute access token that can only place calls through OjaLine's TwiML App. Those calls reach the same `/twiml` webhook and ConversationRelay agent as a phone call. Next to the keypad it shows the demo shop's book, read live from the chain, so you can watch an entry land. Calls are capped at 10 minutes each, 6 per visitor per hour and 150 a day, because every call spends Twilio credit.
+
 ## Safety
 
 - **Nothing is written without a "yes".** The agent proposes a write, reads it back, and the server holds it. `confirm_pending` is refused unless the caller has spoken since the read-back, so the model can't confirm on its own.
@@ -79,6 +83,7 @@ go run . -smoke <gnokey-key> -shop <address>   # live clerk writes, signed from 
 | `GNO_RPC`, `GNO_CHAIN_ID` | Testnet RPC and chain (default `onyx-1`) |
 | `TRADERS` | JSON list of `{"phone", "shop", "pin"}` for known traders |
 | `DEMO_SHOP`, `DEMO_PIN` | A shop any caller can open with the demo PIN |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_API_KEY`, `TWILIO_API_SECRET`, `TWILIO_TWIML_APP_SID` | Turn on the browser line at `/call`: a TwiML App whose voice URL is `/twiml`, and an API key to sign short-lived access tokens |
 | `VOICE_LANGUAGE`, `TTS_PROVIDER`, `TTS_VOICE` | ConversationRelay voice settings |
 | `LEDGER=mem` | Use the in-memory practice book instead of the chain |
 

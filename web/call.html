@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OjaLine – call the credit book</title>
+<style>
+  :root {
+    --bg: #f6f1e7; --card: #fffdf8; --ink: #1f1a14; --muted: #6d6458;
+    --line: #e4dccd; --accent: #1f7a4d; --accent-ink: #fff; --warn: #b4452f;
+    --chip: #efe7d7;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 980px; margin: 0 auto; padding: 32px 20px 48px; }
+  header h1 { margin: 0; font-size: 34px; letter-spacing: -0.02em; }
+  header p { margin: 4px 0 0; color: var(--muted); font-size: 18px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-top: 28px; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 22px; }
+  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin: 0 0 14px; }
+  button { font: inherit; cursor: pointer; border-radius: 10px; border: 1px solid var(--line);
+    background: var(--card); color: var(--ink); padding: 10px 14px; }
+  button:disabled { opacity: 0.45; cursor: default; }
+  #callBtn { width: 100%; padding: 16px; font-size: 19px; font-weight: 600;
+    background: var(--accent); color: var(--accent-ink); border: none; }
+  #callBtn.hang { background: var(--warn); }
+  #status { margin: 14px 0 4px; font-weight: 600; min-height: 24px; }
+  #timer { color: var(--muted); font-variant-numeric: tabular-nums; min-height: 22px; }
+  .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 16px; }
+  .pad button { font-size: 20px; padding: 12px 0; font-variant-numeric: tabular-nums; }
+  .row { display: flex; gap: 8px; margin-top: 10px; }
+  .row button { flex: 1; }
+  .pin { margin-top: 16px; padding: 12px 14px; background: var(--chip); border-radius: 10px; }
+  .pin b { font-size: 20px; letter-spacing: 0.12em; font-variant-numeric: tabular-nums; }
+  ul.say { margin: 8px 0 0; padding-left: 20px; }
+  ul.say li { margin: 4px 0; }
+  table { width: 100%; border-collapse: collapse; }
+  td, th { text-align: left; padding: 8px 4px; border-bottom: 1px solid var(--line); }
+  th { font-size: 13px; color: var(--muted); font-weight: 500; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .tag { font-size: 12px; padding: 2px 7px; border-radius: 99px; background: var(--chip); color: var(--muted); }
+  .tag.credit { background: #fbe7dd; color: #8a3a1f; }
+  .tag.payment { background: #dff1e6; color: #1f6640; }
+  .flash { animation: flash 2.4s ease-out; }
+  @keyframes flash { from { background: #fff3b8; } to { background: transparent; } }
+  .muted { color: var(--muted); }
+  a { color: var(--accent); }
+  footer { margin-top: 28px; color: var(--muted); font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>OjaLine</h1>
+    <p>The credit book you can call. Talk to it like you'd talk to your shop assistant, and it writes to the shop's ledger on Gno.land.</p>
+  </header>
+
+  <div class="grid">
+    <section class="card">
+      <h2>Call from your browser</h2>
+      {{if .Ready}}
+      <button id="callBtn">Call OjaLine</button>
+      {{else}}
+      <button id="callBtn" disabled>Browser calling is being set up</button>
+      {{end}}
+      <div id="status" role="status" aria-live="polite"></div>
+      <div id="timer"></div>
+
+      <div class="pad" id="pad" aria-label="Keypad">
+        <button>1</button><button>2</button><button>3</button>
+        <button>4</button><button>5</button><button>6</button>
+        <button>7</button><button>8</button><button>9</button>
+        <button>*</button><button>0</button><button>#</button>
+      </div>
+      <div class="row"><button id="muteBtn" disabled>Mute</button></div>
+
+      {{if .DemoPIN}}
+      <div class="pin">Demo PIN: <b>{{.DemoPIN}}</b> &nbsp;<span class="muted">key it in or say it</span></div>
+      {{end}}
+
+      <h2 style="margin-top:22px">Try saying</h2>
+      <ul class="say">
+        <li>"Mama Ngozi took a bag of rice, five thousand naira."</li>
+        <li>"Baba Tunde paid two thousand."</li>
+        <li>"Who owes me money?"</li>
+        <li>"Mama Ngozi don pay 3k." <span class="muted">(Pidgin works too)</span></li>
+      </ul>
+      <p class="muted">OjaLine reads every entry back and only writes after you say yes.</p>
+    </section>
+
+    <section class="card">
+      <h2 id="bookTitle">The shop's book</h2>
+      <table>
+        <thead><tr><th>Customer</th><th class="num">Owes</th><th class="num">Unconfirmed</th></tr></thead>
+        <tbody id="customers"><tr><td colspan="3" class="muted">Loading…</td></tr></tbody>
+      </table>
+      <h2 style="margin-top:22px">Latest entries</h2>
+      <table>
+        <tbody id="recent"><tr><td class="muted">Loading…</td></tr></tbody>
+      </table>
+      <p id="explorer" class="muted"></p>
+    </section>
+  </div>
+
+  <footer>
+    Calls run on Twilio ConversationRelay. Entries are written to Ledgerline on Gno.land by OjaLine's clerk key, which
+    the shop owner authorised and can revoke. Each customer confirms or disputes their own entries.
+  </footer>
+</main>
+
+<script src="/twilio.min.js"></script>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const callBtn = $("callBtn"), statusEl = $("status"), timerEl = $("timer"), muteBtn = $("muteBtn");
+  let device = null, call = null, started = 0, tick = null, muted = false;
+
+  const setStatus = (t) => { statusEl.textContent = t; };
+  const explain = (e) => {
+    const msg = String((e && e.message) || e);
+    return /permission|NotAllowed|31401|31208/i.test(msg)
+      ? "OjaLine needs your microphone. Allow it in the browser's address bar, then call again."
+      : "Could not call: " + msg;
+  };
+  const inCall = (on) => {
+    callBtn.textContent = on ? "Hang up" : "Call OjaLine";
+    callBtn.classList.toggle("hang", on);
+    muteBtn.disabled = !on;
+    if (!on) { clearInterval(tick); tick = null; muted = false; muteBtn.textContent = "Mute"; }
+    pollBook(on ? 3000 : 20000);
+  };
+
+  async function startCall() {
+    callBtn.disabled = true;
+    setStatus("Getting a line…");
+    try {
+      const r = await fetch("/token", { method: "POST" });
+      if (!r.ok) throw new Error((await r.text()) || ("HTTP " + r.status));
+      const { token } = await r.json();
+      if (device) device.destroy();
+      device = new Twilio.Device(token, { codecPreferences: ["opus", "pcmu"], logLevel: "warn" });
+      device.on("error", (e) => setStatus("Line error: " + (e.message || e)));
+      setStatus("Calling…");
+      call = await device.connect();
+      call.on("ringing", () => setStatus("Ringing…"));
+      call.on("accept", () => {
+        setStatus("Connected. Key in or say the PIN.");
+        started = Date.now();
+        tick = setInterval(() => {
+          const s = Math.floor((Date.now() - started) / 1000);
+          timerEl.textContent = Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+        }, 500);
+      });
+      const done = (why) => () => { setStatus(why); call = null; inCall(false); };
+      call.on("disconnect", done("Call ended."));
+      call.on("cancel", done("Call cancelled."));
+      call.on("reject", done("Call rejected."));
+      call.on("error", (e) => { setStatus(explain(e)); });
+      inCall(true);
+    } catch (e) {
+      setStatus(explain(e));
+      call = null; inCall(false);
+    } finally {
+      callBtn.disabled = false;
+    }
+  }
+
+  if (callBtn && !callBtn.disabled) {
+    callBtn.addEventListener("click", () => { if (call) call.disconnect(); else startCall(); });
+  }
+  muteBtn.addEventListener("click", () => {
+    if (!call) return;
+    muted = !muted; call.mute(muted);
+    muteBtn.textContent = muted ? "Unmute" : "Mute";
+  });
+  $("pad").addEventListener("click", (ev) => {
+    const b = ev.target.closest("button");
+    if (b && call) call.sendDigits(b.textContent);
+  });
+
+  // ---- live book ----------------------------------------------------------
+  const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+  let cur = "", lastTop = null, pollTimer = null;
+  const money = (n) => (cur === "NGN" ? "₦" : (cur ? cur + " " : "")) + Number(n).toLocaleString("en-NG");
+
+  async function loadBook() {
+    try {
+      const r = await fetch("/book", { cache: "no-store" });
+      const b = await r.json();
+      cur = b.currency || "";
+      if (b.name) $("bookTitle").textContent = b.name + " — book";
+      const cs = b.customers || [];
+      $("customers").innerHTML = cs.length
+        ? cs.map((c) => `<tr><td>${esc(c.name)}</td><td class="num">${money(c.owed)}</td><td class="num">${c.pending || ""}</td></tr>`).join("")
+        : `<tr><td colspan="3" class="muted">No customers yet.</td></tr>`;
+      const es = b.recent || [];
+      const top = es.length ? es[0].id : null;
+      $("recent").innerHTML = es.length
+        ? es.map((e, i) => `<tr${i === 0 && lastTop !== null && top !== lastTop ? ' class="flash"' : ""}>
+            <td>#${e.id}</td><td><span class="tag ${esc(e.kind)}">${esc(e.kind)}</span></td>
+            <td>${esc(e.customer)}</td><td class="num">${money(e.amount)}</td><td class="muted">${esc(e.status)}</td></tr>`).join("")
+        : `<tr><td class="muted">No entries yet.</td></tr>`;
+      lastTop = top;
+      if (b.explorer) $("explorer").innerHTML = `<a href="${esc(b.explorer)}" target="_blank" rel="noopener">See this book on Gno.land ↗</a>`;
+    } catch (e) { /* keep the last view */ }
+  }
+  function pollBook(ms) {
+    clearInterval(pollTimer);
+    loadBook();
+    pollTimer = setInterval(loadBook, ms);
+  }
+  pollBook(20000);
+})();
+</script>
+</body>
+</html>

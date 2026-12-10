@@ -3,8 +3,10 @@ package main
 import (
 	"crypto/hmac"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"google.golang.org/genai"
+	"net/http"
 
 	"context"
 	"encoding/json"
@@ -448,5 +450,109 @@ func TestMatchCustomers(t *testing.T) {
 	}
 	if d := describeNames(cs[:2]); d != "Mama Ngozi (mama-ngozi) or Ngozi Okafor (ngozi-okafor)" {
 		t.Errorf("describe: %q", d)
+	}
+}
+
+func TestBrowserToken(t *testing.T) {
+	b := browserLine{AccountSID: "ACx", APIKey: "SKx", APISecret: "secret", AppSID: "APx"}
+	now := time.Unix(1_800_000_000, 0)
+	tok := b.accessToken("web-1", now)
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 {
+		t.Fatalf("token has %d parts", len(parts))
+	}
+	mac := hmac.New(sha256.New, []byte("secret"))
+	mac.Write([]byte(parts[0] + "." + parts[1]))
+	if base64.RawURLEncoding.EncodeToString(mac.Sum(nil)) != parts[2] {
+		t.Fatal("bad signature")
+	}
+	var head map[string]string
+	var body struct {
+		Iss, Sub string
+		Exp      int64
+		Grants   struct {
+			Identity string
+			Voice    struct {
+				Incoming struct{ Allow bool }
+				Outgoing struct {
+					AppSID string `json:"application_sid"`
+				}
+			}
+		}
+	}
+	h, _ := base64.RawURLEncoding.DecodeString(parts[0])
+	p, _ := base64.RawURLEncoding.DecodeString(parts[1])
+	json.Unmarshal(h, &head)
+	if err := json.Unmarshal(p, &body); err != nil {
+		t.Fatal(err)
+	}
+	if head["cty"] != "twilio-fpa;v=1" || head["alg"] != "HS256" {
+		t.Fatalf("header %v", head)
+	}
+	if body.Iss != "SKx" || body.Sub != "ACx" || body.Grants.Identity != "web-1" ||
+		body.Grants.Voice.Outgoing.AppSID != "APx" || body.Grants.Voice.Incoming.Allow ||
+		body.Exp != now.Add(tokenTTL).Unix() {
+		t.Fatalf("payload %+v", body)
+	}
+}
+
+func TestLimiter(t *testing.T) {
+	l := newLimiter(2, 3)
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	if !l.allow("a", now) || !l.allow("a", now) || l.allow("a", now) {
+		t.Fatal("per-IP limit")
+	}
+	if !l.allow("b", now) || l.allow("c", now) {
+		t.Fatal("daily limit")
+	}
+	if !l.allow("a", now.Add(25*time.Hour)) {
+		t.Fatal("new day should reset")
+	}
+}
+
+func TestWebRoutes(t *testing.T) {
+	cfg := config{PublicURL: "https://ojaline.example", DemoShop: demoShopAddr, DemoPIN: "2580", LedgerPkg: "gno.land/r/x/ledgerline"}
+	h := newServer(cfg, demoLedger(), func(Shop) Talker { return &fakeTalker{} })
+	get := func(path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest("GET", path, nil))
+		return w
+	}
+	if w := get("/call"); w.Code != 200 || !strings.Contains(w.Body.String(), "2580") || !strings.Contains(w.Body.String(), "being set up") {
+		t.Fatalf("/call: %d", w.Code)
+	}
+	if w := get("/twilio.min.js"); w.Code != 200 || w.Body.Len() < 100000 {
+		t.Fatalf("/twilio.min.js: %d %d", w.Code, w.Body.Len())
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("POST", "/token", nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("/token without setup: %d", w.Code)
+	}
+	w = get("/book")
+	var book struct {
+		Customers []struct{ Name string }
+		Explorer  string
+	}
+	json.Unmarshal(w.Body.Bytes(), &book)
+	if len(book.Customers) != 2 || !strings.Contains(book.Explorer, "ledgerline:shop/") {
+		t.Fatalf("/book: %s", w.Body.String())
+	}
+
+	cfg.Browser = browserLine{AccountSID: "ACx", APIKey: "SKx", APISecret: "s", AppSID: "APx"}
+	h = newServer(cfg, demoLedger(), func(Shop) Talker { return &fakeTalker{} })
+	r := httptest.NewRequest("POST", "/token", nil)
+	r.Header.Set("Origin", "https://evil.example")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("foreign origin: %d", w.Code)
+	}
+	r = httptest.NewRequest("POST", "/token", nil)
+	r.Header.Set("Origin", "https://ojaline.example")
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"token"`) {
+		t.Fatalf("token: %d %s", w.Code, w.Body.String())
 	}
 }
