@@ -126,7 +126,13 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
+// extraRoutes lets optional files add handlers (see demoaudio.go).
+var extraRoutes []func(*http.ServeMux)
+
 func addWebRoutes(mux *http.ServeMux, cfg config, ledger Ledger) {
+	for _, add := range extraRoutes {
+		add(mux)
+	}
 	lim := newLimiter(6, 150)
 
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
@@ -150,7 +156,7 @@ func addWebRoutes(mux *http.ServeMux, cfg config, ledger Ledger) {
 			return
 		}
 		// Only our own page asks for tokens.
-		if o := r.Header.Get("Origin"); o != "" && cfg.PublicURL != "" && o != cfg.PublicURL {
+		if o := r.Header.Get("Origin"); o != "" && o != baseURL(cfg, r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -205,7 +211,7 @@ func addWebRoutes(mux *http.ServeMux, cfg config, ledger Ledger) {
 			out["recent"] = list
 		}
 		if strings.HasPrefix(cfg.LedgerPkg, "gno.land/") {
-			out["explorer"] = "https://gno.land/" + strings.TrimPrefix(cfg.LedgerPkg, "gno.land/") + ":shop/" + cfg.DemoShop
+			out["explorer"] = cfg.GnoWeb + "/" + strings.TrimPrefix(cfg.LedgerPkg, "gno.land/") + ":shop/" + cfg.DemoShop
 		}
 		json.NewEncoder(w).Encode(out)
 	})

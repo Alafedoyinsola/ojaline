@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"google.golang.org/genai"
 	"net/http"
 
@@ -16,6 +17,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -194,11 +196,14 @@ func (f *fakeTalker) Turn(ctx context.Context, text string, say func(string)) (b
 type fakeLogin struct{}
 
 func (fakeLogin) Known(from string) bool { return from == "+234" }
-func (fakeLogin) Unlock(_ context.Context, from, pin string) (Shop, bool) {
+func (fakeLogin) Unlock(_ context.Context, from, pin string) (Shop, error) {
 	if pin == "1234" {
-		return Shop{Addr: "g1x", Name: "Ada Provisions"}, true
+		return Shop{Addr: "g1x", Name: "Ada Provisions"}, nil
 	}
-	return Shop{}, false
+	if pin == "5555" { // stands for "the ledger is unreachable"
+		return Shop{}, errors.New("rpc 502")
+	}
+	return Shop{}, errBadPIN
 }
 
 func TestRelayFlow(t *testing.T) {
@@ -511,7 +516,7 @@ func TestLimiter(t *testing.T) {
 }
 
 func TestWebRoutes(t *testing.T) {
-	cfg := config{PublicURL: "https://ojaline.example", DemoShop: demoShopAddr, DemoPIN: "2580", LedgerPkg: "gno.land/r/x/ledgerline"}
+	cfg := config{PublicURL: "https://ojaline.example", DemoShop: demoShopAddr, DemoPIN: "2580", LedgerPkg: "gno.land/r/x/ledgerline", GnoWeb: "https://latest.testnets.gno.land"}
 	h := newServer(cfg, demoLedger(), func(Shop) Talker { return &fakeTalker{} })
 	get := func(path string) *httptest.ResponseRecorder {
 		w := httptest.NewRecorder()
@@ -535,7 +540,7 @@ func TestWebRoutes(t *testing.T) {
 		Explorer  string
 	}
 	json.Unmarshal(w.Body.Bytes(), &book)
-	if len(book.Customers) != 2 || !strings.Contains(book.Explorer, "ledgerline:shop/") {
+	if len(book.Customers) != 2 || book.Explorer != "https://latest.testnets.gno.land/r/x/ledgerline:shop/"+demoShopAddr {
 		t.Fatalf("/book: %s", w.Body.String())
 	}
 
@@ -554,5 +559,201 @@ func TestWebRoutes(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"token"`) {
 		t.Fatalf("token: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestBaseURL(t *testing.T) {
+	r := httptest.NewRequest("POST", "/twiml", nil)
+	r.Host = "ojaline-ada.koyeb.app"
+	if got := baseURL(config{}, r); got != "https://ojaline-ada.koyeb.app" {
+		t.Fatalf("from host: %s", got)
+	}
+	if got := baseURL(config{PublicURL: "https://x.example"}, r); got != "https://x.example" {
+		t.Fatalf("from config: %s", got)
+	}
+	t.Setenv("PUBLIC_URL", "")
+	t.Setenv("KOYEB_PUBLIC_DOMAIN", "ojaline-ada.koyeb.app")
+	cfg, err := loadConfig()
+	if err != nil || cfg.PublicURL != "https://ojaline-ada.koyeb.app" {
+		t.Fatalf("koyeb domain: %q %v", cfg.PublicURL, err)
+	}
+}
+
+// writingTalker simulates a turn that starts a slow chain write.
+type writingTalker struct {
+	committed atomic.Bool
+	release   chan struct{}
+	mu        sync.Mutex
+	turns     []string
+}
+
+func (w *writingTalker) Committed() bool { return w.committed.Load() }
+
+func (w *writingTalker) Turn(ctx context.Context, text string, say func(string)) (bool, error) {
+	w.mu.Lock()
+	w.turns = append(w.turns, text)
+	w.mu.Unlock()
+	w.committed.Store(false)
+	if text == "yes" {
+		w.committed.Store(true)
+		say("Recording that now. ")
+		select {
+		case <-w.release: // the chain write
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		say("Done, recorded.")
+		return false, nil
+	}
+	say("Heard: " + text)
+	return false, nil
+}
+
+func TestBargeInDuringWrite(t *testing.T) {
+	wt := &writingTalker{release: make(chan struct{})}
+	srv := httptest.NewServer(&relay{login: fakeLogin{}, newTalker: func(Shop) Talker { return wt }})
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	send := func(v map[string]any) {
+		b, _ := json.Marshal(v)
+		conn.Write(ctx, websocket.MessageText, b)
+	}
+	var said strings.Builder
+	reader := make(chan struct{})
+	go func() {
+		defer close(reader)
+		for {
+			_, b, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			var m struct{ Token string }
+			json.Unmarshal(b, &m)
+			said.WriteString(m.Token)
+			if strings.Contains(said.String(), "Heard: next thing") {
+				return
+			}
+		}
+	}()
+	send(map[string]any{"type": "setup", "callSid": "CA1", "from": "+234"})
+	for _, d := range "1234" {
+		send(map[string]any{"type": "dtmf", "digit": string(d)})
+	}
+	send(map[string]any{"type": "prompt", "voicePrompt": "yes"})
+	time.Sleep(200 * time.Millisecond)
+	// The caller talks over the write: an interrupt, then a new prompt.
+	send(map[string]any{"type": "interrupt"})
+	send(map[string]any{"type": "prompt", "voicePrompt": "next thing"})
+	time.Sleep(200 * time.Millisecond)
+	close(wt.release)
+	<-reader
+	out := said.String()
+	if !strings.Contains(out, "Done, recorded.") {
+		t.Fatalf("write result was cut off: %q", out)
+	}
+	if strings.Index(out, "Done, recorded.") > strings.Index(out, "Heard: next thing") {
+		t.Fatalf("next prompt ran before the write finished: %q", out)
+	}
+}
+
+func TestInterruptNoteStaysOnCallerSide(t *testing.T) {
+	if got := interruptedText("All done"); strings.Contains(got, "interrupt") {
+		t.Fatalf("marker leaked into model text: %q", got)
+	}
+	b := &book{}
+	b.cutOff = true
+	if got := b.userText("who owes me"); !strings.Contains(got, "spoke over") || !strings.HasSuffix(got, "who owes me") {
+		t.Fatalf("note missing: %q", got)
+	}
+	if got := b.userText("again"); got != "again" {
+		t.Fatalf("note repeated: %q", got)
+	}
+}
+
+func TestUnlockLedgerErrorIsNotBadPIN(t *testing.T) {
+	ft := &fakeTalker{}
+	srv := httptest.NewServer(&relay{login: fakeLogin{}, newTalker: func(Shop) Talker { return ft }})
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	send := func(v map[string]any) {
+		b, _ := json.Marshal(v)
+		conn.Write(ctx, websocket.MessageText, b)
+	}
+	next := func() string {
+		for {
+			_, b, err := conn.Read(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m struct {
+				Type, Token string
+				Last        bool
+			}
+			json.Unmarshal(b, &m)
+			if m.Type == "end" {
+				return "<hangup>"
+			}
+			if m.Last {
+				return m.Token
+			}
+		}
+	}
+	send(map[string]any{"type": "setup", "callSid": "CA1", "from": "+234"})
+	next() // greeting
+	// Three ledger failures must not lock the caller out.
+	for i := 0; i < 3; i++ {
+		for _, d := range "5555" {
+			send(map[string]any{"type": "dtmf", "digit": string(d)})
+		}
+		if s := next(); !strings.Contains(s, "can't reach the ledger") {
+			t.Fatalf("try %d: %q", i, s)
+		}
+	}
+	for _, d := range "1234" {
+		send(map[string]any{"type": "dtmf", "digit": string(d)})
+	}
+	if s := next(); !strings.Contains(s, "You're in") {
+		t.Fatalf("after outages the right PIN should work: %q", s)
+	}
+}
+
+type flakyLedger struct {
+	*memLedger
+	fails int
+}
+
+func (f *flakyLedger) ShopInfo(ctx context.Context, shop string) (string, string, error) {
+	if f.fails > 0 {
+		f.fails--
+		return "", "", errors.New("rpc 502")
+	}
+	return f.memLedger.ShopInfo(ctx, shop)
+}
+
+func TestPinLoginRetriesAndCaches(t *testing.T) {
+	fl := &flakyLedger{memLedger: demoLedger(), fails: 2}
+	p := &pinLogin{cfg: config{DemoShop: demoShopAddr, DemoPIN: "2580"}, ledger: fl}
+	shop, err := p.Unlock(context.Background(), "+1", "2580")
+	if err != nil || shop.Name == "" || !shop.Demo {
+		t.Fatalf("retry: %+v %v", shop, err)
+	}
+	fl.fails = 5 // the node is down now, but the shop is cached
+	if _, err := p.Unlock(context.Background(), "+1", "2580"); err != nil {
+		t.Fatalf("cache: %v", err)
+	}
+	if _, err := p.Unlock(context.Background(), "+1", "0000"); !errors.Is(err, errBadPIN) {
+		t.Fatalf("bad PIN: %v", err)
 	}
 }

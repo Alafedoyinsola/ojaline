@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // This file holds everything about the conversation that doesn't depend on
@@ -63,6 +64,25 @@ type book struct {
 	end     bool
 	say     func(string) // speaks to the caller mid-turn; set by each Turn
 	wrote   string       // set when this turn wrote to the book: what to tell the caller
+	cutOff  bool         // the caller spoke over the last reply
+
+	// committed is set once a turn starts writing to the book. From then on
+	// the relay lets the turn finish instead of cancelling it on barge-in, so
+	// the caller always hears whether the write landed.
+	committed atomic.Bool
+}
+
+// Committed reports whether the current turn has started a write.
+func (b *book) Committed() bool { return b.committed.Load() }
+
+// userText marks a caller message that followed an interruption. The note
+// goes on the caller's side so the model never copies it into its replies.
+func (b *book) userText(text string) string {
+	if b.cutOff {
+		b.cutOff = false
+		return "(The caller spoke over your last reply, so they may not have heard all of it.) " + text
+	}
+	return text
 }
 
 // startTurn resets per-turn state.
@@ -70,6 +90,7 @@ func (b *book) startTurn(say func(string)) {
 	b.turn++
 	b.say = say
 	b.wrote = ""
+	b.committed.Store(false)
 }
 
 // salvage handles a model failure. If the turn already wrote to the book,
@@ -80,8 +101,6 @@ func (b *book) salvage() string {
 }
 
 const maxToolRounds = 6
-
-const interruptedNote = " (interrupted)"
 
 func (b *book) system(ctx context.Context) (string, error) {
 	customers, err := b.ledger.Customers(ctx, b.shop.Addr)
@@ -286,6 +305,7 @@ func (b *book) tool(ctx context.Context, name string, input []byte) (string, err
 			return "", errors.New("read the action back and wait for the caller to say yes before confirming")
 		}
 		b.pending = nil
+		b.committed.Store(true)
 		// Chain writes take a few seconds; fill the silence right away.
 		if b.say != nil {
 			b.say("Recording that now. ")

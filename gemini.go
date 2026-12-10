@@ -58,7 +58,7 @@ func (g *GeminiAgent) Turn(ctx context.Context, text string, say func(string)) (
 			}
 		}
 	}()
-	g.history = append(g.history, genai.NewContentFromText(text, genai.RoleUser))
+	g.history = append(g.history, genai.NewContentFromText(g.userText(text), genai.RoleUser))
 	system, err := g.system(ctx)
 	if err != nil {
 		return false, err
@@ -73,6 +73,7 @@ func (g *GeminiAgent) Turn(ctx context.Context, text string, say func(string)) (
 		parts, calls, spoken, err := g.generate(ctx, cfg, say)
 		if ctx.Err() != nil {
 			g.history = append(g.history, genai.NewContentFromText(interruptedText(spoken), genai.RoleModel))
+			g.cutOff = true
 			return false, ctx.Err()
 		}
 		if err != nil {

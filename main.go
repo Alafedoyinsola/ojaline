@@ -25,6 +25,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anthropics/anthropic-sdk-go/v2"
@@ -47,6 +48,7 @@ type config struct {
 	GnoRPC     string
 	GnoChainID string
 	LedgerPkg  string
+	GnoWeb     string // web viewer for the chain, for links
 	Mnemonic   string
 
 	Traders  []trader
@@ -85,6 +87,7 @@ func loadConfig() (config, error) {
 		GnoRPC:      env("GNO_RPC", "https://rpc.latest.testnets.gno.land:443"),
 		GnoChainID:  env("GNO_CHAIN_ID", "onyx-1"),
 		LedgerPkg:   env("LEDGER_PKG", "gno.land/r/g1purdlspz8uz6k9pmrqxwpdjgmxalfcuqfye6f9/ledgerline"),
+		GnoWeb:      strings.TrimRight(env("GNO_WEB", "https://latest.testnets.gno.land"), "/"),
 		Mnemonic:    os.Getenv("CLERK_MNEMONIC"),
 		DemoShop:    os.Getenv("DEMO_SHOP"),
 		DemoPIN:     os.Getenv("DEMO_PIN"),
@@ -99,6 +102,9 @@ func loadConfig() (config, error) {
 		if err := json.Unmarshal([]byte(s), &c.Traders); err != nil {
 			return c, fmt.Errorf("TRADERS: %w", err)
 		}
+	}
+	if c.PublicURL == "" && os.Getenv("KOYEB_PUBLIC_DOMAIN") != "" {
+		c.PublicURL = "https://" + os.Getenv("KOYEB_PUBLIC_DOMAIN")
 	}
 	if c.RelaySecret == "" {
 		c.RelaySecret = c.TwilioToken
@@ -172,7 +178,7 @@ func main() {
 		ledger = g
 	}
 	if cfg.PublicURL == "" {
-		log.Fatal("PUBLIC_URL is required")
+		slog.Warn("PUBLIC_URL not set: using https:// plus each request's Host header")
 	}
 	if cfg.TwilioToken == "" {
 		slog.Warn("TWILIO_AUTH_TOKEN not set: webhook signatures are NOT checked")
@@ -197,6 +203,7 @@ func newServer(cfg config, ledger Ledger, newTalker func(Shop) Talker) http.Hand
 		newTalker: newTalker,
 		verify:    func(sid, tok string) bool { return validRelayToken(cfg.RelaySecret, sid, tok) },
 		maxCall:   10 * time.Minute,
+		logText:   os.Getenv("LOG_TRANSCRIPT") == "1",
 	})
 	addWebRoutes(mux, cfg, ledger)
 	return mux
@@ -208,6 +215,9 @@ func newServer(cfg config, ledger Ledger, newTalker func(Shop) Talker) http.Hand
 type pinLogin struct {
 	cfg    config
 	ledger Ledger
+
+	mu    sync.Mutex
+	shops map[string]Shop // name and currency by address, once read
 }
 
 func (p *pinLogin) trader(from string) (trader, bool) {
@@ -221,7 +231,7 @@ func (p *pinLogin) trader(from string) (trader, bool) {
 
 func (p *pinLogin) Known(from string) bool { _, ok := p.trader(from); return ok }
 
-func (p *pinLogin) Unlock(ctx context.Context, from, pin string) (Shop, bool) {
+func (p *pinLogin) Unlock(ctx context.Context, from, pin string) (Shop, error) {
 	addr := ""
 	demo := false
 	if t, ok := p.trader(from); ok && eq(t.PIN, pin) {
@@ -229,14 +239,50 @@ func (p *pinLogin) Unlock(ctx context.Context, from, pin string) (Shop, bool) {
 	} else if p.cfg.DemoPIN != "" && p.cfg.DemoShop != "" && eq(p.cfg.DemoPIN, pin) {
 		addr, demo = p.cfg.DemoShop, true
 	} else {
-		return Shop{}, false
+		return Shop{}, errBadPIN
 	}
-	name, cur, err := p.ledger.ShopInfo(ctx, addr)
+	shop, err := p.shopInfo(ctx, addr)
 	if err != nil {
-		slog.Error("shop info", "shop", addr, "err", err)
-		return Shop{}, false
+		return Shop{}, err
 	}
-	return Shop{Addr: addr, Name: name, Currency: cur, Demo: demo}, true
+	shop.Demo = demo
+	return shop, nil
+}
+
+// shopInfo reads a shop's name and currency, retrying a flaky node, and
+// remembers them: they rarely change and a caller with the right PIN should
+// not be turned away by one failed read.
+func (p *pinLogin) shopInfo(ctx context.Context, addr string) (Shop, error) {
+	p.mu.Lock()
+	cached, ok := p.shops[addr]
+	p.mu.Unlock()
+	if ok {
+		return cached, nil
+	}
+	var err error
+	for try := 0; try < 3; try++ {
+		if try > 0 {
+			select {
+			case <-time.After(time.Duration(try) * time.Second):
+			case <-ctx.Done():
+				return Shop{}, ctx.Err()
+			}
+		}
+		var name, cur string
+		name, cur, err = p.ledger.ShopInfo(ctx, addr)
+		if err == nil {
+			s := Shop{Addr: addr, Name: name, Currency: cur}
+			p.mu.Lock()
+			if p.shops == nil {
+				p.shops = map[string]Shop{}
+			}
+			p.shops[addr] = s
+			p.mu.Unlock()
+			return s, nil
+		}
+		slog.Warn("shop info", "shop", addr, "try", try+1, "err", err)
+	}
+	return Shop{}, err
 }
 
 func eq(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
@@ -273,7 +319,7 @@ func twimlHandler(cfg config, ledger Ledger, login *pinLogin, w http.ResponseWri
 		return
 	}
 	if cfg.TwilioToken != "" {
-		u := cfg.PublicURL + r.URL.RequestURI()
+		u := baseURL(cfg, r) + r.URL.RequestURI()
 		if !validTwilioSignature(cfg.TwilioToken, u, r.PostForm, r.Header.Get("X-Twilio-Signature")) {
 			http.Error(w, "bad signature", http.StatusForbidden)
 			return
@@ -298,7 +344,7 @@ func twimlHandler(cfg config, ledger Ledger, login *pinLogin, w http.ResponseWri
 	}
 
 	var resp twimlResponse
-	wsURL := "wss://" + strings.TrimPrefix(strings.TrimPrefix(cfg.PublicURL, "https://"), "http://") + "/relay"
+	wsURL := "wss://" + strings.TrimPrefix(strings.TrimPrefix(baseURL(cfg, r), "https://"), "http://") + "/relay"
 	resp.Connect.Relay = conversationRelay{
 		URL:           wsURL,
 		Language:      cfg.Language,
@@ -312,6 +358,15 @@ func twimlHandler(cfg config, ledger Ledger, login *pinLogin, w http.ResponseWri
 	w.Header().Set("Content-Type", "text/xml")
 	fmt.Fprint(w, xml.Header)
 	xml.NewEncoder(w).Encode(resp)
+}
+
+// baseURL is the server's public address: PUBLIC_URL when set, otherwise
+// https:// plus the Host the request came to (hosts terminate TLS for us).
+func baseURL(cfg config, r *http.Request) string {
+	if cfg.PublicURL != "" {
+		return cfg.PublicURL
+	}
+	return "https://" + r.Host
 }
 
 // validTwilioSignature checks X-Twilio-Signature: base64 HMAC-SHA1 over the

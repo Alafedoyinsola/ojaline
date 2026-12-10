@@ -48,7 +48,7 @@ func (a *Agent) Turn(ctx context.Context, text string, say func(string)) (end bo
 			}
 		}
 	}()
-	a.messages = append(a.messages, anthropic.NewUserMessage(anthropic.NewTextBlock(text)))
+	a.messages = append(a.messages, anthropic.NewUserMessage(anthropic.NewTextBlock(a.userText(text))))
 	system, err := a.system(ctx)
 	if err != nil {
 		return false, err
@@ -82,6 +82,7 @@ func (a *Agent) Turn(ctx context.Context, text string, say func(string)) (end bo
 				// Barged in: keep what was already said so the history
 				// stays a valid user/assistant alternation.
 				a.messages = append(a.messages, anthropic.NewAssistantMessage(anthropic.NewTextBlock(interruptedText(spoken.String()))))
+				a.cutOff = true
 				return false, ctx.Err()
 			}
 			return false, err
@@ -110,9 +111,12 @@ func (a *Agent) Turn(ctx context.Context, text string, say func(string)) (end bo
 	return a.end, errors.New("too many tool rounds")
 }
 
+// interruptedText is what we keep of a reply the caller spoke over: just
+// the words already said. The interruption itself is noted on the caller's
+// next message (book.userText).
 func interruptedText(spoken string) string {
 	if strings.TrimSpace(spoken) == "" {
-		return "(interrupted before speaking)"
+		return "..."
 	}
-	return spoken + interruptedNote
+	return spoken
 }

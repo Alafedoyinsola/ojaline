@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -29,8 +30,10 @@ type inbound struct {
 type Login interface {
 	// Known reports whether the caller ID belongs to a registered trader.
 	Known(from string) bool
-	// Unlock returns the shop for this caller and PIN, or false.
-	Unlock(ctx context.Context, from, pin string) (Shop, bool)
+	// Unlock returns the shop for this caller and PIN. It returns
+	// errBadPIN for a wrong PIN; any other error means the shop could not be
+	// reached, which is not the caller's fault.
+	Unlock(ctx context.Context, from, pin string) (Shop, error)
 }
 
 // relay serves one ConversationRelay websocket per call.
@@ -39,7 +42,11 @@ type relay struct {
 	newTalker func(Shop) Talker
 	verify    func(callSid, token string) bool // nil skips the check (tests)
 	maxCall   time.Duration                    // 0: no limit
+	logText   bool                             // log what callers say and what we say (LOG_TRANSCRIPT)
 }
+
+// errBadPIN is the one Unlock error that counts against the caller.
+var errBadPIN = errors.New("wrong PIN")
 
 const (
 	pinLen      = 4
@@ -85,6 +92,9 @@ func (c *call) send(ctx context.Context, v any) {
 
 // say speaks a whole sentence.
 func (c *call) say(ctx context.Context, text string) {
+	if c.rl.logText {
+		c.log.Info("said", "text", text)
+	}
 	c.send(ctx, map[string]any{"type": "text", "token": text, "last": true})
 }
 
@@ -131,6 +141,9 @@ func (c *call) run(ctx context.Context) {
 				c.pinDigit(ctx, m.Digit)
 			}
 		case "prompt":
+			if c.rl.logText {
+				c.log.Info("heard", "text", m.VoicePrompt)
+			}
 			if c.talker == nil {
 				// Callers may say their PIN instead of keying it.
 				for _, d := range spokenDigits(m.VoicePrompt) {
@@ -143,6 +156,9 @@ func (c *call) run(ctx context.Context) {
 			}
 			c.startTurn(ctx, m.VoicePrompt)
 		case "interrupt":
+			if c.committed() {
+				continue // a write is in flight: finish it and say how it went
+			}
 			c.stopTurn()
 		case "error":
 			c.log.Warn("relay error", "desc", m.Description)
@@ -160,8 +176,13 @@ func (c *call) pinDigit(ctx context.Context, d string) {
 	}
 	pin := c.pin.String()
 	c.pin.Reset()
-	shop, ok := c.rl.login.Unlock(ctx, c.from, pin)
-	if !ok {
+	shop, err := c.rl.login.Unlock(ctx, c.from, pin)
+	if err != nil && !errors.Is(err, errBadPIN) {
+		c.log.Error("unlock", "err", err)
+		c.say(ctx, "Sorry, I can't reach the ledger right now. Please key in your PIN again in a moment.")
+		return
+	}
+	if err != nil {
 		c.tries++
 		if c.tries >= maxPINTries {
 			c.say(ctx, "Sorry, that PIN is not right. Goodbye.")
@@ -188,9 +209,14 @@ func (c *call) startTurn(ctx context.Context, text string) {
 	go func() {
 		defer close(done)
 		defer cancel()
+		var spoken strings.Builder
 		end, err := c.talker.Turn(tctx, text, func(tok string) {
+			spoken.WriteString(tok)
 			c.send(tctx, map[string]any{"type": "text", "token": tok, "last": false})
 		})
+		if c.rl.logText && spoken.Len() > 0 {
+			c.log.Info("said", "text", spoken.String(), "interrupted", tctx.Err() != nil)
+		}
 		if tctx.Err() != nil {
 			return // interrupted: the caller is already talking
 		}
@@ -206,15 +232,36 @@ func (c *call) startTurn(ctx context.Context, text string) {
 	}()
 }
 
+// committed reports whether the turn in flight has started writing to the
+// book.
+func (c *call) committed() bool {
+	w, ok := c.talker.(interface{ Committed() bool })
+	return ok && w.Committed()
+}
+
+// commitWait bounds how long a new prompt waits for a write in flight.
+const commitWait = 45 * time.Second
+
+// stopTurn ends the turn in flight. A turn that has started writing to the
+// book is allowed to finish (up to commitWait), so the caller hears whether
+// the write landed and the model sees its result before the next prompt.
 func (c *call) stopTurn() {
 	c.turnMu.Lock()
 	cancel, done := c.cancel, c.turnDone
 	c.cancel, c.turnDone = nil, nil
 	c.turnMu.Unlock()
-	if cancel != nil {
-		cancel()
-		<-done
+	if cancel == nil {
+		return
 	}
+	if c.committed() {
+		select {
+		case <-done:
+			return
+		case <-time.After(commitWait):
+		}
+	}
+	cancel()
+	<-done
 }
 
 // spokenDigits pulls digits out of a transcript like "one two 3 four".
